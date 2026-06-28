@@ -1,0 +1,200 @@
+# Build an Instagram Report Bot (Node.js + Playwright + Computer Vision)
+
+Create a CLI bot that automates Instagram reporting. Uses Playwright for browser automation and a custom NCC (Normalized Cross-Correlation) template matching engine for finding UI elements visually.
+
+**Strategy for every clickable action:** Try CV template matching first → Playwright locators (`getByRole`, `getByText`, `getByLabel`) → CSS selectors / fallback button indices as final fallback.
+
+---
+
+## Project Structure
+
+```
+instagram_report_bot/
+├── main.js                 ← Entry point + main menu loop
+├── package.json
+├── src/
+│   ├── config.js           ← Constants, selectors, ultra-fast delays, report tree
+│   ├── vision.js           ← NCC template matching engine (Jimp-based)
+│   ├── instagram.js        ← Manual login monitoring + profile report automation
+│   ├── capture.js          ← Interactive template capture (Green rectangle selection)
+│   ├── ui.js               ← CLI menu interface (readline-sync + clipboardy)
+│   └── logger.js           ← Colored logging + session log persistence
+├── templates/              ← Auto-created
+├── sessions/               ← Auto-created
+└── logs/                   ← Auto-created
+```
+
+---
+
+## package.json
+
+```json
+{
+  "name": "instagram-report-bot",
+  "version": "3.0.0",
+  "description": "Instagram Report Bot - Ultra Fast Mobile Edition",
+  "main": "main.js",
+  "scripts": {
+    "start": "node main.js"
+  },
+  "dependencies": {
+    "playwright": "^1.40.0",
+    "jimp": "^0.22.12",
+    "chalk": "^4.1.2",
+    "readline-sync": "^1.4.10",
+    "clipboardy": "^2.3.0"
+  }
+}
+```
+
+Use CommonJS (`require` / `module.exports`) throughout the **entire** project. Do NOT use ES modules.
+
+---
+
+## config.js
+
+```js
+module.exports = {
+  INSTAGRAM_URL: 'https://www.instagram.com/',
+  INSTAGRAM_LOGIN_URL: 'https://www.instagram.com/accounts/login/',
+
+  // iPhone 14 Pro Max Spoofer
+  VIEWPORT: { width: 430, height: 932 },
+  DEVICE_SCALE_FACTOR: 3,
+  IS_MOBILE: true,
+  HAS_TOUCH: true,
+  USER_AGENT: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+
+  BROWSER_ARGS: [
+    '--disable-blink-features=AutomationControlled',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-infobars',
+    '--disable-extensions',
+    '--disable-popup-blocking',
+  ],
+
+  // ULTRA FAST DELAYS
+  DELAYS: {
+    AFTER_NAV:       { min: 400, max: 600 },
+    AFTER_CLICK:     { min: 50,  max: 100 },
+    BETWEEN_REPORTS: { min: 200, max: 400 },
+    AFTER_LOGIN:     { min: 2000, max: 3000 },
+    PAGE_STABLE:     { min: 200, max: 400 },
+    MENU_APPEAR:     { min: 200, max: 400 },
+  },
+
+  SELECTORS: {
+    MORE_OPTIONS: ['svg[aria-label="More options"]', '[aria-label="More options"]', 'svg[aria-label="خيارات أخرى"]'],
+    REPORT_BUTTON: ['button:has-text("Report")', 'button:has-text("الإبلاغ")'],
+    SUBMIT_BUTTON: ['button:has-text("Submit")', 'button:has-text("إرسال")', 'button:has-text("Next")'],
+    CLOSE_BUTTON: ['button[aria-label="Close"]', 'svg[aria-label="Close"]', 'button:has-text("Close")'],
+  },
+
+  // SIMPLE REPORTS TREE (Final sub-categories)
+  REPORT_TREE: {
+    '1': { label: "It's spam", sub: null },
+    '2': { label: "I just don't like it", sub: null },
+    '3': { label: "Bullying or unwanted contact", sub: null },
+    '4': { label: "Suicide, self-injury or eating disorders", sub: null },
+    '5': { label: "Violence, hate or exploitation", sub: null },
+    '6': { label: "Selling or promoting restricted items", sub: null },
+    '7': { label: "Nudity or sexual activity", sub: null },
+    '8': { label: "Scam or fraud", sub: null },
+    '9': { label: "False information", sub: null }
+  },
+
+  CV: {
+    CONFIDENCE_THRESHOLD: 0.68,
+    SEARCH_STRIDE: 2,
+    SCALES: [1.0, 0.9, 1.1],
+  },
+
+  TEMPLATES_DIR: './templates',
+  SESSION_DIR:   './sessions',
+  SESSION_FILE:  './sessions/session.json',
+  LOGS_DIR:      './logs',
+};
+
+module.exports.randomDelay = function(cfg) {
+  return new Promise(r => setTimeout(r, Math.floor(Math.random() * (cfg.max - cfg.min + 1)) + cfg.min));
+};
+```
+
+---
+
+## logger.js
+Export a `Logger` class with methods `info`, `success`, `warn`, `error`, `report(url, status, category)`, `summary()`, and `saveSession()`. Use chalk v4. Save logs to `logs/` folder. **Crucial:** Add robust error logging and debug information (print exactly what fails and why) so errors can be easily tracked.
+
+---
+
+## vision.js
+Export `VisionEngine(page, logger)`. Implements Normalized Cross-Correlation using summed-area tables (integral images) for O(1) patch evaluation. **Crucial:** Guard against division by zero `if (denomSq < 1e-6) return null`. Expose `findAndClick(templateName)` which takes a screenshot, searches scales, and clicks the center of the best match.
+
+---
+
+## instagram.js
+
+Export `InstagramBot(page, visionEngine, logger)`.
+
+**Login Flow (`ensureLoggedIn`):**
+1. Load cookies from `sessions/session.json`. If valid, done.
+2. If invalid, go to login page. Print "Please log in manually".
+3. Poll `page.url()` every 3 seconds for up to 6 minutes. When the URL no longer contains `/login`, assume success, save cookies, return true.
+
+**Report Flow (`report(url, categoryKey)`):**
+Max 3 retries. Wrap each action in a helper `tryClick([...strategies])` that returns true on the first successful function. The flow MUST be executed extremely fast:
+
+1. **Navigate** to URL, wait for load.
+2. **Click "More options" (⋯)**
+3. **Click "Report"**: (Try matching with computer vision first, very quickly).
+4. **Click "Report account"**: Automatically select the bottom option in the dialog.
+   - Strategy: `page.locator('[role="dialog"] button').nth(1).click()` or match by text.
+5. **Click "Posting content that shouldn't be on Instagram"**: Automatically select the first option in the next dialog.
+   - Strategy: `page.locator('[role="dialog"] button').first().click()` or match by text.
+6. **Click the Final Chosen Category**: Click the category chosen by the user from the `REPORT_TREE` (e.g., "It's spam").
+7. **Click Submit**
+8. **Close dialog** and loop/repeat the process for the next URL.
+
+*Note:* Keep delays between these clicks *extremely* short (as defined in config).
+
+---
+
+## capture.js
+
+Export `startCaptureMode(page, logger)`.
+Injects a UI into the browser allowing the user to select an area with a green rectangle.
+1. Inject a transparent overlay `pointer-events:none` showing X/Y mouse coordinates.
+2. Expose `__onCaptureF2Pressed__` to Node.
+3. Listen for `F2` keydown. When pressed, inject a fullscreen `pointer-events:auto` transparent div with a `crosshair` cursor.
+4. Listen to `mousedown`, `mousemove`, `mouseup` on this fullscreen div to let the user draw a green dashed rectangle.
+5. On `mouseup`, remove the fullscreen div (restoring Instagram interactivity), hide the rectangle, and send the coordinates to Node.
+6. Node then asks via `readlineSync.question` for the template name, and takes a `page.screenshot({ clip: {x, y, w, h} })`.
+
+---
+
+## ui.js
+
+Export CLI menus using `readline-sync` and `chalk`.
+Include `mainMenu` and `addUrls`. 
+In the report setup, show the user the `REPORT_TREE` (the simple reports) and ask them to choose a category number.
+Return `{ categoryKey }`.
+
+---
+
+## main.js
+
+Entry point.
+1. Launch Chromium `headless: false`.
+2. Spoof iPhone properties inside `addInitScript`:
+   ```js
+   Object.defineProperty(navigator, 'webdriver', { get: () => false });
+   Object.defineProperty(navigator, 'platform', { get: () => 'iPhone' });
+   Object.defineProperty(navigator, 'vendor', { get: () => 'Apple Computer, Inc.' });
+   Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 5 });
+   delete window.chrome;
+   ```
+3. Initialize `context` with `deviceScaleFactor: 3, isMobile: true, hasTouch: true, viewport: {width: 430, height: 932}`.
+4. Ensure login.
+5. Loop `ui.mainMenu()`.
+6. For reporting, iterate over added URLs and call `bot.report()`.
